@@ -168,9 +168,16 @@ export PLANE_BASE_URL="http://localhost:8000"
 export PLANE_ASSET_STORAGE_ORIGINS="http://localhost:9000"
 python -m plane_mcp http
 ```
-Clients connect to `/http/api-key/mcp` with headers:
+Under `fork-v1` only the API-key transport is mounted, at `/http/api-key/mcp`;
+the OAuth and SSE apps are not built and no OAuth configuration is read. The
+bind defaults to port 8211 on all interfaces; `PLANE_HTTP_HOST` and
+`PLANE_HTTP_PORT` override it (e.g. `127.0.0.1` and a free port for a local
+stand). Clients connect to `/http/api-key/mcp` with headers:
 - `Authorization: Bearer <PAT>`
 - `X-Workspace-slug: <workspace-slug>`
+
+A request with a missing or wrong PAT, or without the workspace header, is
+rejected with 401.
 
 ### Fork v1 Workflows & Examples
 
@@ -289,21 +296,55 @@ asset(action="delete_user", asset_id="<user_asset_uuid>")
 
 ### Acceptance & Smoke Testing
 
-- **Offline test suite** (mocked DRF responses and contract validation):
-  ```bash
-  uv run --extra dev pytest tests/fork_v1/ -v
-  ```
-- **Opt-in live smoke test** (against a dedicated disposable test workspace):
-  ```bash
-  export PLANE_FORK_LIVE=1
-  export PLANE_API_KEY="<dedicated-test-api-key>"
-  export PLANE_WORKSPACE_SLUG="<dedicated-test-workspace>"
-  export PLANE_PROJECT_ID="<dedicated-test-project-uuid>"
-  export PLANE_TEST_USER_ID="<dedicated-test-user-uuid>"
-  export PLANE_ASSET_STORAGE_ORIGINS="http://localhost:9000"
-  export PLANE_BASE_URL="http://localhost:8000"
-  uv run --extra dev pytest tests/fork_v1/test_live.py -v
-  ```
+**Offline test suite** (contract tests plus the wire regression; no real
+stand needed):
+```bash
+uv run --extra dev pytest tests/fork_v1/ -v
+```
+The wire regression installs the built wheel into a clean virtualenv outside
+the source tree, runs the `plane-mcp-server` entry point as a child process,
+and speaks real MCP over child stdio and real streamable HTTP against a
+controlled mock of the fork REST API and its storage, all on loopback sockets.
+It covers all seven tools and the six workflows above, list/text/None result
+decoding, the cursor walk across empty filtered pages, snooze day-start
+verification, byte-exact upload/download round-trips, the PAT header matrix
+(missing, wrong, missing workspace header, success) and a child-log scan
+proving the PAT is never logged. It is a locally runnable regression only: it
+does not replace the real live acceptance below.
+
+**Live smoke against a disposable stand** (opt-in, fail closed):
+
+The destructive smoke runs only when the gate below is fully satisfied.
+PLANE_FORK_LIVE must be exactly 1 (any other value is refused, never guessed
+at) and PLANE_FORK_LIVE_CONFIRM_DISPOSABLE must be exactly DISPOSABLE, an
+explicit acknowledgement that the target is a throwaway stand whose data may
+be destroyed. The stand URL must be named explicitly on a loopback host and
+the expected workspace and project are verified against the stand's own
+responses; there is no fallback to PLANE_BASE_URL, to the public default, or
+to a stale PLANE_INTERNAL_BASE_URL, which is refused outright. Credentials
+come from the environment only -- never from repository files -- and are
+never echoed into failure messages or logs.
+
+```bash
+export PLANE_FORK_LIVE=1
+export PLANE_FORK_LIVE_CONFIRM_DISPOSABLE=DISPOSABLE
+export PLANE_FORK_LIVE_BASE_URL="http://127.0.0.1:8000"     # the disposable stand, loopback only
+export PLANE_FORK_LIVE_API_KEY="<dedicated-stand-pat>"
+export PLANE_FORK_LIVE_WORKSPACE="<expected-workspace-slug>"
+export PLANE_FORK_LIVE_PROJECT_ID="<expected-project-uuid>"
+export PLANE_FORK_LIVE_TEST_USER_ID="<disposable-test-user-uuid>"
+export PLANE_FORK_LIVE_STORAGE_ORIGINS="http://127.0.0.1:9000"
+uv run --extra dev pytest tests/fork_v1/test_live.py -v
+```
+
+With PLANE_FORK_LIVE unset the smoke is skipped; with it set and the gate
+unmet, the smoke FAILS listing every unmet requirement by variable name (no
+SKIP). The smoke runs the packaged wheel the same way as the wire regression
+and additionally verifies the effective workspace/project identity, the six
+workflows, decoding, the cursor walk, snooze and byte-exact downloads against
+the real stand. The browser end-to-end run is a separate dependent task, and
+tearing down the disposable stand (generic assets and relations have no
+DELETE) is part of the stand owner's teardown.
 
 ## Configuration
 
