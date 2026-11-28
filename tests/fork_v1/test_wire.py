@@ -14,6 +14,7 @@ which stays a separate, explicitly enabled step.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import uuid
@@ -577,8 +578,6 @@ def test_wire_http_pat_missing_wrong_success_headers(packaged: PackagedServer, m
             "Authorization": f"Bearer {mock_plane.api_key}",
             "x-workspace-slug": mock_plane.workspace_slug,
         }
-        import asyncio
-
         names = asyncio.run(http_tool_names(child.mcp_url, auth))
         assert names == EXPECTED_TOOLS
 
