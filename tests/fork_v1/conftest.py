@@ -3,6 +3,9 @@
 Provides:
 - api: records all HTTP calls made by ForkAPI transport and provides Django-like responses.
 - call: fixture calling FastMCP call_tool synchronously, returning decoded output or raising on tool error.
+- packaged: the built wheel installed into a clean venv outside the source tree (session scope).
+- mock_plane: a controlled mock of the fork REST API and its storage on a real loopback socket.
+- wire: a real MCP client session over child stdio of the packaged entry point.
 """
 
 from __future__ import annotations
@@ -17,6 +20,9 @@ from typing import Any
 import pytest
 import requests
 from fastmcp.exceptions import ToolError
+
+from tests.fork_v1.mock_plane import MockPlane
+from tests.fork_v1.wire_harness import PackagedServer, make_stdio_wire
 
 
 class RecordedRequest:
@@ -228,3 +234,32 @@ def call(fork_mcp):
         return None
 
     return _call
+
+
+@pytest.fixture(scope="session")
+def packaged(tmp_path_factory) -> PackagedServer:
+    """The built wheel installed into a clean venv outside the source tree.
+
+    Built once per test session: every wire child runs the installed entry
+    point, never a local import of the working copy.
+    """
+    server = PackagedServer(tmp_path_factory.mktemp("packaged-wheel"))
+    server.build()
+    return server
+
+
+@pytest.fixture
+def mock_plane() -> MockPlane:
+    """A controlled mock of the fork REST API and storage on loopback."""
+    plane = MockPlane()
+    plane.start()
+    yield plane
+    plane.stop()
+
+
+@pytest.fixture
+def wire(packaged, mock_plane, tmp_path):
+    """A real MCP client over child stdio of the packaged server entry point."""
+    session = make_stdio_wire(packaged, mock_plane, tmp_path)
+    yield session
+    session.close()
