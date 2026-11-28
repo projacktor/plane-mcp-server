@@ -136,6 +136,175 @@ Seven names chose between two operations with a parameter
 reproduce; calling one tells you its replacement. `get_pql_reference` is
 unchanged.
 
+## API Profiles
+
+The server supports two distinct operational profiles chosen by the operator via `PLANE_API_PROFILE`:
+
+1. **`default` (upstream cloud & standard deployments)**:
+   - Uses the official `plane-sdk==0.3.3`.
+   - Full catalogue of 33 tools across standard resources, PQL query filtering, and OAuth / PAT / stdio transports.
+2. **`fork-v1` (Plane Fork v1)**:
+   - Direct Django REST API adapter for the Plane fork backend (`@15c103573`).
+   - Dedicated catalogue of **7 tools**: `state`, `workitem`, `member`, `workitem_relation`, `project`, `intake`, `asset`.
+   - Native support for the `hold` workflow state group without SDK model drop or PQL dependency.
+   - Authentication via API key / PAT over stdio or HTTP headers (`/http/api-key/mcp`). OAuth is refused under `fork-v1`.
+
+### Starting the Server under `fork-v1`
+
+**stdio:**
+```bash
+export PLANE_API_PROFILE=fork-v1
+export PLANE_API_KEY="<your-api-key>"
+export PLANE_WORKSPACE_SLUG="<your-workspace-slug>"
+export PLANE_BASE_URL="http://localhost:8000"           # or self-hosted URL
+export PLANE_ASSET_STORAGE_ORIGINS="http://localhost:9000,https://s3.example.com"
+uvx plane-mcp-server stdio
+```
+
+**Streamable HTTP with Personal Access Token (PAT):**
+```bash
+export PLANE_API_PROFILE=fork-v1
+export PLANE_BASE_URL="http://localhost:8000"
+export PLANE_ASSET_STORAGE_ORIGINS="http://localhost:9000"
+python -m plane_mcp http
+```
+Clients connect to `/http/api-key/mcp` with headers:
+- `Authorization: Bearer <PAT>`
+- `X-Workspace-slug: <workspace-slug>`
+
+### Fork v1 Workflows & Examples
+
+#### 1. States & Hold Lifecycle (`state` and `workitem`)
+Manage project workflow states and transition work items into or out of Hold:
+```python
+# Create a dedicated Hold state (group must be one of: backlog, unstarted, hold, started, completed, cancelled)
+state(action="create", project_id="<uuid>", name="On Hold", color="#F59E0B", group="hold")
+
+# Create a work item in default state
+workitem(action="create", project_id="<uuid>", name="Feature task", priority="medium")
+
+# Move to Hold state by explicit state UUID:
+workitem(action="update", project_id="<uuid>", workitem_id="<uuid>", state="<hold_state_uuid>")
+
+# Or target the project's single hold state by group:
+workitem(action="update", project_id="<uuid>", workitem_id="<uuid>", state_group="hold")
+
+# List work items filtered to a state group (walks paginated cursors):
+workitem(action="list", project_id="<uuid>", state_group="hold", per_page=20)
+
+# Return to active progress by naming the target state or group:
+workitem(action="update", project_id="<uuid>", workitem_id="<uuid>", state_group="started")
+```
+
+#### 2. Project Members (`member`)
+Addresses memberships by membership UUID while listing user UUIDs:
+```python
+# List project members (reports user_id, role, is_active)
+member(action="list_project", project_id="<uuid>")
+
+# Add user to project (role: admin (20), member (15), guest (5); default: member)
+# Returns {"membership_id": "<uuid>", "user_id": "<uuid>", "role": 15}
+member(action="add_to_project", project_id="<uuid>", user_id="<user_uuid>", role="member")
+
+# Change project role using the returned membership_id
+member(action="change_project_role", project_id="<uuid>", membership_id="<membership_uuid>", role="admin")
+
+# Remove member from project (needs membership_id, not user_id)
+member(action="remove_from_project", project_id="<uuid>", membership_id="<membership_uuid>")
+```
+
+#### 3. Work Item Relations (`workitem_relation`)
+Read and create links across 8 built-in types (`blocking`, `blocked_by`, `duplicate`, `relates_to`, `start_before`, `start_after`, `finish_before`, `finish_after`):
+```python
+# Create relation (target work items can belong to any project in the workspace)
+workitem_relation(
+    action="create",
+    project_id="<uuid>",
+    workitem_id="<issue_uuid_1>",
+    relation_type="blocking",
+    workitem_ids=["<issue_uuid_2>"],
+)
+
+# List relations (backend mirrors directions; reads grouped by relation type)
+workitem_relation(action="list", project_id="<uuid>", workitem_id="<issue_uuid_1>")
+```
+
+#### 4. Project Summary (`project`)
+Query specific metrics without pulling every counter:
+```python
+# Returns {id, name, identifier, counts: {issues: N, states: M}}
+project(action="summary", project_id="<uuid>", fields=["issues", "states"])
+```
+
+#### 5. Intake Queue Triage (`intake`)
+Manage the triage queue with verified single-PATCH updates:
+```python
+# Create an intake issue
+intake(action="create", project_id="<uuid>", name="Bug report", priority="high")
+
+# Triage: update status (-2: pending, -1: declined, 0: snoozed, 1: accepted, 2: duplicate)
+# Status 0 requires snoozed_till; status 2 requires duplicate_to
+intake(
+    action="update",
+    project_id="<uuid>",
+    workitem_id="<workitem_uuid>",
+    status=0,
+    snoozed_till="2026-12-01T09:00:00Z",
+)
+
+# Retrieve intake issue details
+intake(action="retrieve", project_id="<uuid>", workitem_id="<workitem_uuid>")
+
+# Delete unaccepted intake issue (removes both intake record and underlying issue)
+intake(action="delete", project_id="<uuid>", workitem_id="<workitem_uuid>")
+```
+
+#### 6. Files & Assets (`asset`)
+3-phase upload (register with Plane, upload directly to object storage, confirm) for unbound project files and user avatars/covers:
+```python
+# Upload project file not bound to a work item
+asset(
+    action="upload_project",
+    project_id="<uuid>",
+    name="document.pdf",
+    mime_type="application/pdf",
+    content_base64="<base64-encoded-content>",
+)
+
+# Get temporary signed download URL
+asset(action="download_url", asset_id="<asset_uuid>")
+
+# Upload user profile avatar or cover image (raster images: jpeg, png, webp, gif)
+asset(
+    action="upload_user",
+    entity_type="USER_AVATAR",
+    name="avatar.png",
+    mime_type="image/png",
+    content_base64="<base64-encoded-image>",
+)
+
+# Delete user asset
+asset(action="delete_user", asset_id="<user_asset_uuid>")
+```
+
+### Acceptance & Smoke Testing
+
+- **Offline test suite** (mocked DRF responses and contract validation):
+  ```bash
+  uv run --extra dev pytest tests/fork_v1/ -v
+  ```
+- **Opt-in live smoke test** (against a dedicated disposable test workspace):
+  ```bash
+  export PLANE_FORK_LIVE=1
+  export PLANE_API_KEY="<dedicated-test-api-key>"
+  export PLANE_WORKSPACE_SLUG="<dedicated-test-workspace>"
+  export PLANE_PROJECT_ID="<dedicated-test-project-uuid>"
+  export PLANE_TEST_USER_ID="<dedicated-test-user-uuid>"
+  export PLANE_ASSET_STORAGE_ORIGINS="http://localhost:9000"
+  export PLANE_BASE_URL="http://localhost:8000"
+  uv run --extra dev pytest tests/fork_v1/test_live.py -v
+  ```
+
 ## Configuration
 
 ### Authentication

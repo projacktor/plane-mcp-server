@@ -51,6 +51,15 @@ def test_two_servers_registered_sequentially(monkeypatch):
 
     fork_tools = asyncio.run(server_fork.list_tools())
     fork_advertised_names = {t.name for t in fork_tools}
+    assert fork_advertised_names == {
+        "state",
+        "workitem",
+        "member",
+        "workitem_relation",
+        "project",
+        "intake",
+        "asset",
+    }
 
     # Action names accepted by validation middleware match advertised tools
     validation = ValidateActionArguments()
@@ -259,3 +268,32 @@ def test_timeout_raises_without_retry(monkeypatch):
         fork_api.request("POST", ("workspaces", "my-slug", "projects"), body={"name": "New"})
 
     assert call_count == 1, "Write operation must not be retried on timeout"
+
+
+def test_fork_v1_header_mcp_advertises_all_seven_tools(monkeypatch):
+    """Header-http FastMCP server also advertises all 7 tools under fork-v1."""
+    monkeypatch.setenv("PLANE_API_PROFILE", "fork-v1")
+    from plane_mcp.server import get_header_mcp
+
+    server = get_header_mcp()
+    tools = asyncio.run(server.list_tools())
+    assert {t.name for t in tools} == {
+        "state",
+        "workitem",
+        "member",
+        "workitem_relation",
+        "project",
+        "intake",
+        "asset",
+    }
+
+
+def test_fork_v1_instructions(monkeypatch):
+    """get_server_instructions() returns fork v1 instructions under fork-v1 profile."""
+    from plane_mcp.instructions import FORK_V1_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, get_server_instructions
+
+    monkeypatch.setenv("PLANE_API_PROFILE", "default")
+    assert get_server_instructions() == SERVER_INSTRUCTIONS
+
+    monkeypatch.setenv("PLANE_API_PROFILE", "fork-v1")
+    assert get_server_instructions() == FORK_V1_SERVER_INSTRUCTIONS
