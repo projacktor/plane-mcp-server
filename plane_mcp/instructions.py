@@ -19,3 +19,19 @@ items always belong to a project; ask which if one is not named.
 5. List an epic's children: `workitem list` with pql='childOf("<EPIC-IDENTIFIER>")'
    using the epic's human-readable identifier (e.g. "PROJ-12") from `workitem retrieve`.
 """
+
+FORK_V1_SERVER_INSTRUCTIONS = """
+## Plane Fork v1
+
+Manage project states, work items, members, relations, summaries, intake, and assets using the fork v1 API.
+"""
+
+
+def get_server_instructions() -> str:
+    """Return the server instructions matching the active API profile."""
+    from plane_mcp.client import get_api_profile
+
+    profile = get_api_profile()
+    if profile == "fork-v1":
+        return FORK_V1_SERVER_INSTRUCTIONS
+    return SERVER_INSTRUCTIONS
