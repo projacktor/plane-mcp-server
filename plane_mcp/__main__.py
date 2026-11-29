@@ -130,10 +130,11 @@ async def combined_lifespan(oauth_app, header_app, sse_app):
 def build_http_app(prefix: str = ""):
     """Build the ASGI application served in HTTP mode.
 
-    Under the fork-v1 profile OAuth is refused outright, so only the API-key
-    (PAT) header transport is mounted at `{prefix}/http/api-key`; the OAuth and
-    SSE apps and their well-known routes are never built and no OAuth provider
-    configuration is read. The default profile keeps all three mounts.
+    Under the default (fork-v1) profile OAuth is refused outright, so only the
+    API-key (PAT) header transport is mounted at `{prefix}/http/api-key`; the
+    OAuth and SSE apps and their well-known routes are never built and no OAuth
+    provider configuration is read. The opt-in cloud profile keeps all three
+    mounts.
     """
     header_mcp = get_header_mcp()
     header_app = header_mcp.http_app(stateless_http=True)

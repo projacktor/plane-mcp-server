@@ -101,25 +101,27 @@ FORK_RESOURCE_MODULE_NAMES = (
 
 
 def active_resources() -> tuple[ModuleType, ...]:
-    """Return the resource modules for the active profile."""
+    """Return the resource modules for the active profile.
+
+    fork-v1 — the default when PLANE_API_PROFILE is unset or blank — serves the
+    seven fork resources; 'cloud' is the explicit opt-in for the full plane.so
+    catalogue above.
+    """
     from plane_mcp.client import get_api_profile
 
-    profile = get_api_profile()
-    if profile == "default":
+    if get_api_profile() == "cloud":
         return RESOURCES
-    if profile == "fork-v1":
-        mods = []
-        for name in FORK_RESOURCE_MODULE_NAMES:
-            try:
-                mod = importlib.import_module(f"plane_mcp.fork_v1.{name}")
-                mods.append(mod)
-            except ModuleNotFoundError as err:
-                # Only ignore if the resource module itself hasn't been implemented yet
-                if err.name == f"plane_mcp.fork_v1.{name}":
-                    continue
-                raise
-        return tuple(mods)
-    raise ValueError(f"Unknown PLANE_API_PROFILE: '{profile}'. Must be 'default' or 'fork-v1'.")
+    mods = []
+    for name in FORK_RESOURCE_MODULE_NAMES:
+        try:
+            mod = importlib.import_module(f"plane_mcp.fork_v1.{name}")
+            mods.append(mod)
+        except ModuleNotFoundError as err:
+            # Only ignore if the resource module itself hasn't been implemented yet
+            if err.name == f"plane_mcp.fork_v1.{name}":
+                continue
+            raise
+    return tuple(mods)
 
 
 def action_arguments() -> dict[str, dict[str, frozenset[str]]]:

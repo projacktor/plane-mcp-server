@@ -71,7 +71,10 @@ def get_oauth_mcp(base_path: str = "/") -> FastMCP:
     """Build the FastMCP instance for the OAuth HTTP / SSE transports."""
     profile = get_api_profile()
     if profile == "fork-v1":
-        raise ValueError("OAuth transport is not supported under fork-v1 profile")
+        raise ValueError(
+            "OAuth transport is not supported under the default fork-v1 profile; "
+            "set PLANE_API_PROFILE=cloud to serve the OAuth and SSE transports"
+        )
 
     oauth_mcp = FastMCP(
         "Plane MCP Server",

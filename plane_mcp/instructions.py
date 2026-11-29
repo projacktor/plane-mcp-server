@@ -51,7 +51,11 @@ Key workflows:
 
 
 def get_server_instructions() -> str:
-    """Return the server instructions matching the active API profile."""
+    """Return the server instructions for the active API profile.
+
+    The default (fork-v1) profile gets the fork recipe; the opt-in cloud
+    profile gets the cloud one.
+    """
     from plane_mcp.client import get_api_profile
 
     profile = get_api_profile()
