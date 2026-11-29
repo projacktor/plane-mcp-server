@@ -12,6 +12,7 @@ from fastmcp.server.middleware.logging import StructuredLoggingMiddleware
 from fastmcp.utilities.logging import get_logger
 
 from plane_mcp.coercion import coerce_arguments
+from plane_mcp.tools.legacy import retired_parameter_name
 from plane_mcp.tools.registry import action_arguments, alias_table
 
 logger = get_logger(__name__)
@@ -24,6 +25,15 @@ _UNSET = object()
 def missing_action_error(tool: str, actions: Collection[str]) -> str:
     """Error naming the actions `tool` offers, for a call that chose none."""
     return f"Error: {tool} requires an action. It takes: {', '.join(sorted(actions))}."
+
+
+def bound_action_error(name: str, action: str) -> str:
+    """Error for a call that sent `action` to a name whose operation is already fixed.
+
+    The name chose the operation. A supplied `action` must not retarget it, and
+    dropping it silently would answer a question the caller did not ask.
+    """
+    return f"Error: {name} runs the '{action}' action; it does not take: action. The tool name fixes the operation."
 
 
 def _unambiguous_match(name: str, accepted: Collection[str]) -> str | None:
@@ -72,10 +82,16 @@ class ValidateActionArguments(Middleware):
 
     A refusal is an MCP tool error (`isError: true`), not a text result: a
     caller checking success programmatically must see the failure as a failure.
+
+    A retired tool name is not exempt. It normalizes to the canonical tool and
+    pre-bound action its name fixes -- a supplied `action` cannot retarget it --
+    and to the parameter spellings that name shipped with, and is then judged
+    like any other call.
     """
 
     def __init__(self) -> None:
         self._accepted = action_arguments()
+        self._aliases = alias_table()
         self._defaults: dict[str, dict[str, Any]] = {}
 
     async def on_call_tool(self, context: MiddlewareContext, call_next):
@@ -89,11 +105,13 @@ class ValidateActionArguments(Middleware):
 
     def rejection(self, tool: str, arguments: dict, defaults: dict | None = None) -> str | None:
         """The message refusing this call, or None to let it through."""
+        defaults = defaults if defaults is not None else {}
+        if alias := self._aliases.get(tool):
+            return self._retired_rejection(tool, alias, arguments, defaults)
         by_action = self._accepted.get(tool)
         if by_action is None:
-            # A retired name, or not ours at all. Either way not our business.
+            # Not ours at all. Not our business.
             return None
-        defaults = defaults if defaults is not None else {}
         if "action" not in arguments:
             if len(by_action) == 1:
                 # A single-operation tool takes no action parameter (its schema
@@ -110,6 +128,24 @@ class ValidateActionArguments(Middleware):
             # the permitted set, and a second opinion here would only muddle it.
             return None
         return stray_argument_error(action, arguments, by_action[action], defaults)
+
+    def _retired_rejection(self, name: str, alias: tuple[str, str], arguments: dict, defaults: dict) -> str | None:
+        """Refuse a call on a retired name, judged by the operation its name fixes.
+
+        Normalized before validation: the name resolves to its canonical tool
+        and pre-bound action -- a supplied `action` does not retarget it -- and
+        its arguments are checked in the parameter spellings the retired tool
+        shipped with, the surface the caller sees and dispatch enforces. A
+        misspelling is hinted, never repaired, exactly as on a canonical call.
+        """
+        if "action" in arguments:
+            return bound_action_error(name, alias[1])
+        resource, bound = alias
+        accepted = (self._accepted.get(resource) or {}).get(bound)
+        if accepted is None:
+            return None
+        surface = {retired_parameter_name(field) for field in accepted}
+        return stray_argument_error(bound, arguments, surface, defaults)
 
     async def _advertised_defaults(self, context: MiddlewareContext) -> dict[str, Any] | None:
         """Parameter -> advertised default, for padding detection; None when unknown.

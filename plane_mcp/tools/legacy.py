@@ -26,10 +26,20 @@ from fastmcp.utilities.logging import get_logger
 logger = get_logger(__name__)
 
 
+def retired_parameter_name(name: str) -> str:
+    """The spelling a `workitem_*` parameter ships under on a retired tool.
+
+    This surface renamed `workitem_*` parameters to `work_item_*`, and a retired
+    name keeps the spelling it shipped with. Validation maps the same rule the
+    other way, so both ends of the rename stay one definition.
+    """
+    return name.replace("workitem", "work_item")
+
+
 def _retired_parameter_names(parent: Tool) -> dict[str, ArgTransform]:
     """Rename `workitem_*` parameters back to the `work_item_*` spelling they shipped with."""
     properties = (parent.parameters or {}).get("properties", {})
-    return {name: ArgTransform(name=name.replace("workitem", "work_item")) for name in properties if "workitem" in name}
+    return {name: ArgTransform(name=retired_parameter_name(name)) for name in properties if "workitem" in name}
 
 
 class LegacyNames(Transform):
