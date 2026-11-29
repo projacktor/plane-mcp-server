@@ -59,3 +59,6 @@ dmypy.json
 
 # Ignore AI working files
 */superpowers/*
+
+# Local MCP test config (contains stand API key)
+opencode.json
