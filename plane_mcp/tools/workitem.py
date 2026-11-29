@@ -499,7 +499,9 @@ def register(mcp: FastMCP) -> None:
             if not payload:
                 # An empty PATCH would still touch the record (updated_at moves)
                 # while changing nothing, which reads as success to the caller.
-                return (
+                # ToolError, not a text reply: isError=false told the client the
+                # turn completed, so it never retried with a real field.
+                raise ToolError(
                     "Error: update carries no field to change. Pass at least one of: "
                     + ", ".join(WRITE_FIELDS)
                     + ". To clear start_date, target_date or parent, send null for exactly that field."
