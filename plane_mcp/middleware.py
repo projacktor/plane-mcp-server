@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from difflib import SequenceMatcher
 from typing import Any
 
+from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.server.middleware.logging import StructuredLoggingMiddleware
-from fastmcp.tools.tool import ToolResult
 from fastmcp.utilities.logging import get_logger
 
 from plane_mcp.coercion import coerce_arguments
+from plane_mcp.tools.legacy import retired_parameter_name
 from plane_mcp.tools.registry import action_arguments, alias_table
 
 logger = get_logger(__name__)
+
+# A parameter absent from the advertised schema has no default to compare against,
+# so any explicitly sent value for it is a choice.
+_UNSET = object()
 
 
 def missing_action_error(tool: str, actions: Collection[str]) -> str:
@@ -21,33 +27,90 @@ def missing_action_error(tool: str, actions: Collection[str]) -> str:
     return f"Error: {tool} requires an action. It takes: {', '.join(sorted(actions))}."
 
 
-def stray_argument_error(action: str, arguments: dict, accepted: Collection[str]) -> str | None:
-    """Error naming the arguments `action` does not take, or None when all are valid."""
-    stray = sorted(n for n, value in arguments.items() if n != "action" and value and n not in accepted)
+def bound_action_error(name: str, action: str) -> str:
+    """Error for a call that sent `action` to a name whose operation is already fixed.
+
+    The name chose the operation. A supplied `action` must not retarget it, and
+    dropping it silently would answer a question the caller did not ask.
+    """
+    return f"Error: {name} runs the '{action}' action; it does not take: action. The tool name fixes the operation."
+
+
+def _unambiguous_match(name: str, accepted: Collection[str]) -> str | None:
+    """The one accepted name a stray clearly meant, or None when suggesting is a guess.
+
+    Two candidates within a tenth of each other are a coin flip, not advice.
+    """
+    scored = sorted(
+        ((SequenceMatcher(None, name, candidate).ratio(), candidate) for candidate in accepted),
+        reverse=True,
+    )
+    if not scored:
+        return None
+    (best_ratio, best), *rest = scored
+    if best_ratio < 0.6:
+        return None
+    if rest and best_ratio - rest[0][0] < 0.1:
+        return None
+    return best
+
+
+def stray_argument_error(action: str, arguments: dict, accepted: Collection[str], defaults: dict) -> str | None:
+    """Error naming the arguments `action` does not take, or None when all are valid.
+
+    Only keys the client actually sent are checked, and each of them counts
+    whatever its value: an explicit false, 0 or null is a choice, not silence.
+    The one amnesty is padding -- a value equal to the parameter's advertised
+    schema default was filled in for the caller, not chosen by it, because some
+    clients send every parameter on every call (a customer report).
+    """
+    stray = sorted(
+        n for n, value in arguments.items() if n != "action" and n not in accepted and value != defaults.get(n, _UNSET)
+    )
     if not stray:
         return None
     takes = ", ".join(sorted(accepted)) or "nothing else"
-    return f"Error: action '{action}' does not take: {', '.join(stray)}. It takes: {takes}."
+    message = f"Error: action '{action}' does not take: {', '.join(stray)}. It takes: {takes}."
+    hints = [f"'{name}' -> '{match}'" for name in stray if (match := _unambiguous_match(name, accepted))]
+    if hints:
+        message += f" Did you mean: {', '.join(hints)}?"
+    return message
 
 
 class ValidateActionArguments(Middleware):
-    """Refuse a call whose action is absent, or whose arguments that action has no use for."""
+    """Refuse a call whose action is absent, or whose arguments that action has no use for.
+
+    A refusal is an MCP tool error (`isError: true`), not a text result: a
+    caller checking success programmatically must see the failure as a failure.
+
+    A retired tool name is not exempt. It normalizes to the canonical tool and
+    pre-bound action its name fixes -- a supplied `action` cannot retarget it --
+    and to the parameter spellings that name shipped with, and is then judged
+    like any other call.
+    """
 
     def __init__(self) -> None:
         self._accepted = action_arguments()
+        self._aliases = alias_table()
+        self._defaults: dict[str, dict[str, Any]] = {}
 
     async def on_call_tool(self, context: MiddlewareContext, call_next):
         arguments = getattr(context.message, "arguments", None)
-        if isinstance(arguments, dict) and (message := self.rejection(context.message.name, arguments)):
-            logger.warning("Plane MCP: %s", message)
-            return ToolResult(content=message)
+        if isinstance(arguments, dict):
+            defaults = await self._advertised_defaults(context)
+            if defaults is not None and (message := self.rejection(context.message.name, arguments, defaults)):
+                logger.warning("Plane MCP: %s", message)
+                raise ToolError(message)
         return await call_next(context)
 
-    def rejection(self, tool: str, arguments: dict) -> str | None:
+    def rejection(self, tool: str, arguments: dict, defaults: dict | None = None) -> str | None:
         """The message refusing this call, or None to let it through."""
+        defaults = defaults if defaults is not None else {}
+        if alias := self._aliases.get(tool):
+            return self._retired_rejection(tool, alias, arguments, defaults)
         by_action = self._accepted.get(tool)
         if by_action is None:
-            # A retired name, or not ours at all. Either way not our business.
+            # Not ours at all. Not our business.
             return None
         if "action" not in arguments:
             if len(by_action) == 1:
@@ -55,7 +118,7 @@ class ValidateActionArguments(Middleware):
                 # omits it), so there is nothing to choose: validate the
                 # arguments against its only action instead of demanding one.
                 ((action, accepted),) = by_action.items()
-                return stray_argument_error(action, arguments, accepted)
+                return stray_argument_error(action, arguments, accepted, defaults)
             # Pydantic names the parameter but not one permitted value, so a caller
             # that omitted the choice learns nothing it did not already know.
             return missing_action_error(tool, by_action)
@@ -64,7 +127,49 @@ class ValidateActionArguments(Middleware):
             # A present-but-wrong action is left alone: the Literal already reports
             # the permitted set, and a second opinion here would only muddle it.
             return None
-        return stray_argument_error(action, arguments, by_action[action])
+        return stray_argument_error(action, arguments, by_action[action], defaults)
+
+    def _retired_rejection(self, name: str, alias: tuple[str, str], arguments: dict, defaults: dict) -> str | None:
+        """Refuse a call on a retired name, judged by the operation its name fixes.
+
+        Normalized before validation: the name resolves to its canonical tool
+        and pre-bound action -- a supplied `action` does not retarget it -- and
+        its arguments are checked in the parameter spellings the retired tool
+        shipped with, the surface the caller sees and dispatch enforces. A
+        misspelling is hinted, never repaired, exactly as on a canonical call.
+        """
+        if "action" in arguments:
+            return bound_action_error(name, alias[1])
+        resource, bound = alias
+        accepted = (self._accepted.get(resource) or {}).get(bound)
+        if accepted is None:
+            return None
+        surface = {retired_parameter_name(field) for field in accepted}
+        return stray_argument_error(bound, arguments, surface, defaults)
+
+    async def _advertised_defaults(self, context: MiddlewareContext) -> dict[str, Any] | None:
+        """Parameter -> advertised default, for padding detection; None when unknown.
+
+        Without the schema the two cannot be told apart, so a failed lookup
+        suspends the check for that call rather than guessing. Results are
+        cached per tool name; schemas are static once tools are registered.
+        """
+        name = getattr(context.message, "name", "")
+        if name in self._defaults:
+            return self._defaults[name]
+        server = getattr(context.fastmcp_context, "fastmcp", None)
+        if server is None:
+            return None
+        try:
+            tool = await server.get_tool(name)
+            parameters = getattr(tool, "parameters", None) or {}
+        except Exception:  # noqa: BLE001 - an unresolvable name is call_next's problem
+            return None
+        defaults = {
+            param: prop["default"] for param, prop in (parameters.get("properties") or {}).items() if "default" in prop
+        }
+        self._defaults[name] = defaults
+        return defaults
 
 
 class CoerceArguments(Middleware):
