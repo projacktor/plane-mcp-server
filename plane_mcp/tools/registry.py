@@ -14,6 +14,7 @@ stray module.
 
 from __future__ import annotations
 
+import importlib
 from types import ModuleType
 
 from plane_mcp.tools import (
@@ -88,18 +89,53 @@ RESOURCES: tuple[ModuleType, ...] = (
     workitem_subscriber,
 )
 
+FORK_RESOURCE_MODULE_NAMES = (
+    "state",
+    "workitem",
+    "member",
+    "workitem_relation",
+    "project",
+    "intake",
+    "asset",
+)
+
+
+def active_resources() -> tuple[ModuleType, ...]:
+    """Return the resource modules for the active profile."""
+    from plane_mcp.client import get_api_profile
+
+    profile = get_api_profile()
+    if profile == "default":
+        return RESOURCES
+    if profile == "fork-v1":
+        mods = []
+        for name in FORK_RESOURCE_MODULE_NAMES:
+            try:
+                mod = importlib.import_module(f"plane_mcp.fork_v1.{name}")
+                mods.append(mod)
+            except ModuleNotFoundError as err:
+                # Only ignore if the resource module itself hasn't been implemented yet
+                if err.name == f"plane_mcp.fork_v1.{name}":
+                    continue
+                raise
+        return tuple(mods)
+    raise ValueError(f"Unknown PLANE_API_PROFILE: '{profile}'. Must be 'default' or 'fork-v1'.")
+
 
 def action_arguments() -> dict[str, dict[str, frozenset[str]]]:
     """Tool name -> action name -> the arguments that action accepts."""
-    return {mod.NAME: {a.name: frozenset(a.requires) | frozenset(a.optional) for a in mod.ACTIONS} for mod in RESOURCES}
+    return {
+        mod.NAME: {a.name: frozenset(a.requires) | frozenset(a.optional) for a in mod.ACTIONS}
+        for mod in active_resources()
+    }
 
 
 def alias_table() -> dict[str, tuple[str, str]]:
     """Legacy tool name -> (resource tool name, action). Raises on a collision."""
     table: dict[str, tuple[str, str]] = {}
     seen: dict[tuple[str, str], str] = {}
-    for mod in RESOURCES:
-        for legacy, action in mod.LEGACY.items():
+    for mod in active_resources():
+        for legacy, action in getattr(mod, "LEGACY", {}).items():
             if legacy in table:
                 raise ValueError(f"duplicate legacy tool name: {legacy}")
             target = (mod.NAME, action)
@@ -119,7 +155,7 @@ def unmapped_table() -> dict[str, str]:
     being aliased to whichever half looks closest.
     """
     table: dict[str, str] = {}
-    for mod in RESOURCES:
+    for mod in active_resources():
         for legacy, reason in getattr(mod, "LEGACY_UNMAPPED", {}).items():
             if legacy in table:
                 raise ValueError(f"duplicate unmapped legacy tool name: {legacy}")
