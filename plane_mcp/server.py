@@ -8,8 +8,7 @@ from fastmcp import FastMCP
 from mcp.types import Icon
 
 from plane_mcp.auth import PlaneHeaderAuthProvider, PlaneOAuthProvider
-from plane_mcp.client import get_api_profile
-from plane_mcp.instructions import get_server_instructions
+from plane_mcp.instructions import SERVER_INSTRUCTIONS
 from plane_mcp.middleware import CoerceArguments, PlaneLoggingMiddleware, ValidateActionArguments
 from plane_mcp.storage import build_token_store
 from plane_mcp.tools import register_tools
@@ -57,9 +56,6 @@ LOG_PAYLOADS = os.getenv("LOG_PAYLOADS", "true").lower() == "true"
 
 def _configured(mcp: FastMCP) -> FastMCP:
     """The middleware stack and tools every transport shares."""
-    # Ensure profile is validated early
-    get_api_profile()
-
     mcp.add_middleware(PlaneLoggingMiddleware(include_payloads=LOG_PAYLOADS))
     mcp.add_middleware(CoerceArguments())
     mcp.add_middleware(ValidateActionArguments())
@@ -69,13 +65,9 @@ def _configured(mcp: FastMCP) -> FastMCP:
 
 def get_oauth_mcp(base_path: str = "/") -> FastMCP:
     """Build the FastMCP instance for the OAuth HTTP / SSE transports."""
-    profile = get_api_profile()
-    if profile == "fork-v1":
-        raise ValueError("OAuth transport is not supported under fork-v1 profile")
-
     oauth_mcp = FastMCP(
         "Plane MCP Server",
-        instructions=get_server_instructions(),
+        instructions=SERVER_INSTRUCTIONS,
         icons=[Icon(src="https://plane.so/favicon.ico", alt="Plane MCP Server")],
         website_url="https://plane.so",
         auth=PlaneOAuthProvider(
@@ -96,7 +88,7 @@ def get_oauth_mcp(base_path: str = "/") -> FastMCP:
 def get_header_mcp():
     header_mcp = FastMCP(
         "Plane MCP Server (header-http)",
-        instructions=get_server_instructions(),
+        instructions=SERVER_INSTRUCTIONS,
         auth=PlaneHeaderAuthProvider(
             required_scopes=["read", "write"],
         ),
@@ -107,6 +99,6 @@ def get_header_mcp():
 def get_stdio_mcp():
     stdio_mcp = FastMCP(
         "Plane MCP Server (stdio)",
-        instructions=get_server_instructions(),
+        instructions=SERVER_INSTRUCTIONS,
     )
     return _configured(stdio_mcp)

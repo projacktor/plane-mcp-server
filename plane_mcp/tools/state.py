@@ -7,7 +7,6 @@ from typing import Any, Literal, get_args
 
 from fastmcp import FastMCP
 from plane.models.enums import CatalogGroupEnum, GroupEnum
-from plane.models.pagination import PaginatedResponse
 from plane.models.states import (
     CreateState,
     CreateWorkspaceState,
@@ -16,7 +15,6 @@ from plane.models.states import (
     UpdateState,
     UpdateWorkspaceState,
 )
-from pydantic import ValidationError
 
 from plane_mcp.client import get_plane_client_context
 from plane_mcp.toolkit import (
@@ -38,30 +36,6 @@ TITLE = "Workflow states"
 TRIAGE = "triage"
 SETTABLE_GROUPS = tuple(group for group in get_args(GroupEnum) if group != TRIAGE)
 assert SETTABLE_GROUPS == get_args(CatalogGroupEnum)
-
-KNOWN_GROUPS = get_args(GroupEnum)
-
-
-class TolerantState(State):
-    """A read-only `State` whose `group` passes unknown values through.
-
-    Plane forks add state groups -- the fork this server was built against
-    ships `hold` -- and the SDK pins `group` to the cloud `GroupEnum` Literal,
-    so one unknown group turns every state read of that project into a
-    validation error before the tool sees any of the data. Reads use this
-    model: a group the SDK knows keeps its meaning, anything else arrives
-    unchanged. Writes keep the SDK models, so the create/update contract stays
-    exactly as advertised.
-    """
-
-    group: str | None = None  # type: ignore[assignment] -- the point of the subclass
-
-
-class TolerantStatePage(PaginatedResponse):
-    """`PaginatedStateResponse` over `TolerantState`: same envelope, laxer items."""
-
-    results: list[TolerantState]
-
 
 ACTIONS = (
     Action(
@@ -88,8 +62,7 @@ FOOTER = (
     "A project also has a triage state, but Plane owns it: it cannot be created here and is "
     "not listed, and Triage is a reserved name. "
     "Omit project_id to work with the workspace catalogue, which is where states live once the "
-    "workspace owns them; sequence and default apply to a project's states only. "
-    "Reads pass state groups unknown to the cloud SDK (a fork may add them)."
+    "workspace owns them; sequence and default apply to a project's states only."
 )
 
 LEGACY = {
@@ -109,12 +82,6 @@ class _Scope:
     kwargs: dict[str, Any]
     create: type
     update: type
-    # The read endpoints, mirroring how the SDK builds its own URLs (plane-sdk
-    # 0.3.3: plane/api/states.py, plane/api/workspace_states.py). They matter
-    # only on the fallback path: when the SDK's Literal-pinned parsing rejects
-    # a payload, the same endpoint is re-read raw and parsed tolerantly.
-    list_path: str
-    retrieve_path: str
 
 
 def _scope_of(client: Any, project_id: str) -> _Scope:
@@ -125,16 +92,12 @@ def _scope_of(client: Any, project_id: str) -> _Scope:
             kwargs={"project_id": project_id},
             create=CreateState,
             update=UpdateState,
-            list_path="{workspace_slug}/projects/{project_id}/states",
-            retrieve_path="{workspace_slug}/projects/{project_id}/states/{state_id}",
         )
     return _Scope(
         namespace=client.workspace_states,
         kwargs={},
         create=CreateWorkspaceState,
         update=UpdateWorkspaceState,
-        list_path="{workspace_slug}/states/",
-        retrieve_path="{workspace_slug}/states/{state_id}/",
     )
 
 
@@ -187,22 +150,10 @@ def register(mcp: FastMCP) -> None:
             return model(**{k: v for k, v in fields.items() if v is not None and k in model.model_fields})
 
         if action == "list":
-            try:
-                response: PaginatedStateResponse = scope.namespace.list(
-                    workspace_slug=workspace_slug, **scope.kwargs, params=page_params(cursor, per_page)
-                )
-                return envelope(response)
-            except ValidationError:
-                # A group the cloud Literal does not know (forks add them, e.g.
-                # `hold`) breaks parsing before the tool sees any data. Re-read
-                # the same endpoint raw and parse tolerantly; `_get` is
-                # SDK-private, but plane-sdk is pinned and the alternative is
-                # turning a fork workspace's state reads into tool errors.
-                raw = scope.namespace._get(
-                    scope.list_path.format(workspace_slug=workspace_slug, **scope.kwargs),
-                    params=page_params(cursor, per_page),
-                )
-                return envelope(TolerantStatePage.model_validate(raw))
+            response: PaginatedStateResponse = scope.namespace.list(
+                workspace_slug=workspace_slug, **scope.kwargs, params=page_params(cursor, per_page)
+            )
+            return envelope(response)
 
         if action == "create":
             if error := needs(action, name=name, color=color):
@@ -216,14 +167,7 @@ def register(mcp: FastMCP) -> None:
             return missing(action, "state_id")
 
         if action == "retrieve":
-            try:
-                return scope.namespace.retrieve(workspace_slug=workspace_slug, **scope.kwargs, state_id=state_id)
-            except ValidationError:
-                # Same fallback as `list`: the SDK refused a group it does not know.
-                raw = scope.namespace._get(
-                    scope.retrieve_path.format(workspace_slug=workspace_slug, **scope.kwargs, state_id=state_id)
-                )
-                return TolerantState.model_validate(raw)
+            return scope.namespace.retrieve(workspace_slug=workspace_slug, **scope.kwargs, state_id=state_id)
 
         if action == "update":
             return scope.namespace.update(
