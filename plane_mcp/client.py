@@ -10,12 +10,38 @@ from plane import PlaneClient
 
 logger = get_logger(__name__)
 
+SUPPORTED_PROFILES = ("default", "fork-v1")
+
+
+def get_api_profile() -> str:
+    """Return the active API profile, defaulting to 'default'.
+
+    Raises:
+        ValueError: If PLANE_API_PROFILE is not one of the supported profiles.
+    """
+    profile = os.getenv("PLANE_API_PROFILE", "default").strip()
+    if not profile:
+        profile = "default"
+    if profile not in SUPPORTED_PROFILES:
+        raise ValueError(f"Invalid PLANE_API_PROFILE: {profile!r}. Expected one of {SUPPORTED_PROFILES}.")
+    return profile
+
 
 class PlaneClientContext(NamedTuple):
     """Context containing Plane client and workspace information."""
 
     client: PlaneClient
     workspace_slug: str
+
+
+class ResolvedCredentials(NamedTuple):
+    """Unified resolved connection credentials."""
+
+    base_url: str
+    api_key: str
+    workspace_slug: str
+    auth_method: str
+    access_token: str | None = None
 
 
 def _workspace_slug(token: AccessToken | None) -> str:
@@ -44,56 +70,64 @@ def current_workspace() -> dict[str, Any]:
     }
 
 
-def get_plane_client_context() -> PlaneClientContext:
+def resolve_credentials(*, allow_oauth: bool = True) -> ResolvedCredentials:
+    """Resolve base URL and credentials for the current connection context.
+
+    Unified resolver: does not fall back to environment API key if an access token is present.
     """
-    Initialize and return a PlaneClient instance with workspace context.
-
-    Authentication is handled by the PlaneOAuthProvider, which supports:
-    1. Environment variables (PLANE_API_KEY + PLANE_WORKSPACE_SLUG)
-    2. HTTP headers (x-api-key + x-workspace-slug)
-    3. OAuth access token
-
-    Environment variables:
-    - PLANE_INTERNAL_BASE_URL: Internal URL for Plane API (preferred for server-to-server calls)
-    - PLANE_BASE_URL: Base URL for Plane API (fallback, default: https://api.plane.so)
-
-    Returns:
-        PlaneClientContext containing configured PlaneClient instance and workspace slug
-
-    Raises:
-        ConfigurationError: If access token is not available or workspace slug is missing
-    """
-    base_url = os.getenv("PLANE_INTERNAL_BASE_URL") or os.getenv("PLANE_BASE_URL", "https://api.plane.so")
-
-    api_key = os.getenv("PLANE_API_KEY", "")
-    access_token = None
-
-    # Get access token from the OAuth provider (which handles all auth methods)
+    base_url = (os.getenv("PLANE_INTERNAL_BASE_URL") or os.getenv("PLANE_BASE_URL", "https://api.plane.so")).rstrip("/")
     stored_access_token: AccessToken | None = get_access_token()
-    workspace_slug = _workspace_slug(stored_access_token)
+
     if stored_access_token:
-        # Determine authentication method to use appropriate PlaneClient constructor
         auth_method = _connected_via(stored_access_token)
+        workspace_slug = _workspace_slug(stored_access_token)
         token = stored_access_token.token
 
-        # For API key auth methods, use api_key parameter; for OAuth, use access_token
         if auth_method in ("api_key_env", "api_key_header"):
             api_key = token
+            access_token = None
         else:
+            if not allow_oauth:
+                raise ValueError("OAuth authentication is not supported in fork-v1 profile")
+            api_key = ""
             access_token = token
 
-    if access_token:
-        client = PlaneClient(
+        return ResolvedCredentials(
             base_url=base_url,
+            api_key=api_key,
+            workspace_slug=workspace_slug,
+            auth_method=auth_method,
             access_token=access_token,
+        )
+
+    # stdio / environment credentials
+    api_key = os.getenv("PLANE_API_KEY", "")
+    workspace_slug = os.getenv("PLANE_WORKSPACE_SLUG", "")
+    return ResolvedCredentials(
+        base_url=base_url,
+        api_key=api_key,
+        workspace_slug=workspace_slug,
+        auth_method="environment",
+        access_token=None,
+    )
+
+
+def get_plane_client_context() -> PlaneClientContext:
+    """Initialize and return a PlaneClient instance with workspace context."""
+    creds = resolve_credentials(allow_oauth=True)
+
+    if creds.access_token:
+        client = PlaneClient(
+            base_url=creds.base_url,
+            access_token=creds.access_token,
         )
     else:
         client = PlaneClient(
-            base_url=base_url,
-            api_key=api_key,
+            base_url=creds.base_url,
+            api_key=creds.api_key,
         )
 
     return PlaneClientContext(
         client=client,
-        workspace_slug=workspace_slug,
+        workspace_slug=creds.workspace_slug,
     )

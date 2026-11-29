@@ -110,6 +110,15 @@ cycle(action="archive", project_id=..., cycle_id=...)
 Every tool's description lists its actions with their required and optional
 parameters, so the catalogue is self-documenting at call time.
 
+**Argument checking.** An argument an action has no use for is refused with an
+MCP tool error (`isError: true`) before anything reaches Plane — with a
+parameter suggestion when exactly one accepted name is close (`state_id`
+suggests `state`). A value equal to the parameter's advertised default is
+treated as client padding rather than as a choice, so callers that fill every
+parameter from the schema keep working; any other explicitly sent value counts,
+including `false`, `0` and `null`. An `update` that carries no field at all is
+refused instead of being sent as an empty PATCH.
+
 **→ [Full tool and action reference](plane_mcp/tools/README.md)**
 
 ### Querying work items
@@ -135,6 +144,216 @@ Seven names chose between two operations with a parameter
 (`manage_project_archive(archive=False)`), which one tool-and-action pair cannot
 reproduce; calling one tells you its replacement. `get_pql_reference` is
 unchanged.
+
+## API Profiles
+
+The server supports two distinct operational profiles chosen by the operator via `PLANE_API_PROFILE`:
+
+1. **`default` (upstream cloud & standard deployments)**:
+   - Uses the official `plane-sdk==0.3.3`.
+   - Full catalogue of 33 tools across standard resources, PQL query filtering, and OAuth / PAT / stdio transports.
+2. **`fork-v1` (Plane Fork v1)**:
+   - Direct Django REST API adapter for the Plane fork backend (`@15c103573`).
+   - Dedicated catalogue of **7 tools**: `state`, `workitem`, `member`, `workitem_relation`, `project`, `intake`, `asset`.
+   - Native support for the `hold` workflow state group without SDK model drop or PQL dependency.
+   - Authentication via API key / PAT over stdio or HTTP headers (`/http/api-key/mcp`). OAuth is refused under `fork-v1`.
+
+### Starting the Server under `fork-v1`
+
+**stdio:**
+```bash
+export PLANE_API_PROFILE=fork-v1
+export PLANE_API_KEY="<your-api-key>"
+export PLANE_WORKSPACE_SLUG="<your-workspace-slug>"
+export PLANE_BASE_URL="http://localhost:8000"           # or self-hosted URL
+export PLANE_ASSET_STORAGE_ORIGINS="http://localhost:9000,https://s3.example.com"
+uvx plane-mcp-server stdio
+```
+
+**Streamable HTTP with Personal Access Token (PAT):**
+```bash
+export PLANE_API_PROFILE=fork-v1
+export PLANE_BASE_URL="http://localhost:8000"
+export PLANE_ASSET_STORAGE_ORIGINS="http://localhost:9000"
+python -m plane_mcp http
+```
+Under `fork-v1` only the API-key transport is mounted, at `/http/api-key/mcp`;
+the OAuth and SSE apps are not built and no OAuth configuration is read. The
+bind defaults to port 8211 on all interfaces; `PLANE_HTTP_HOST` and
+`PLANE_HTTP_PORT` override it (e.g. `127.0.0.1` and a free port for a local
+stand). Clients connect to `/http/api-key/mcp` with headers:
+- `Authorization: Bearer <PAT>`
+- `X-Workspace-slug: <workspace-slug>`
+
+A request with a missing or wrong PAT, or without the workspace header, is
+rejected with 401.
+
+### Fork v1 Workflows & Examples
+
+#### 1. States & Hold Lifecycle (`state` and `workitem`)
+Manage project workflow states and transition work items into or out of Hold:
+```python
+# Create a dedicated Hold state (group must be one of: backlog, unstarted, hold, started, completed, cancelled)
+state(action="create", project_id="<uuid>", name="On Hold", color="#F59E0B", group="hold")
+
+# Create a work item in default state
+workitem(action="create", project_id="<uuid>", name="Feature task", priority="medium")
+
+# Move to Hold state by explicit state UUID:
+workitem(action="update", project_id="<uuid>", workitem_id="<uuid>", state="<hold_state_uuid>")
+
+# Or target the project's single hold state by group:
+workitem(action="update", project_id="<uuid>", workitem_id="<uuid>", state_group="hold")
+
+# List work items filtered to a state group (walks paginated cursors):
+workitem(action="list", project_id="<uuid>", state_group="hold", per_page=20)
+
+# Return to active progress by naming the target state or group:
+workitem(action="update", project_id="<uuid>", workitem_id="<uuid>", state_group="started")
+```
+
+#### 2. Project Members (`member`)
+Addresses memberships by membership UUID while listing user UUIDs:
+```python
+# List project members (reports user_id, role, is_active)
+member(action="list_project", project_id="<uuid>")
+
+# Add user to project (role: admin (20), member (15), guest (5); default: member)
+# Returns {"membership_id": "<uuid>", "user_id": "<uuid>", "role": 15}
+member(action="add_to_project", project_id="<uuid>", user_id="<user_uuid>", role="member")
+
+# Change project role using the returned membership_id
+member(action="change_project_role", project_id="<uuid>", membership_id="<membership_uuid>", role="admin")
+
+# Remove member from project (needs membership_id, not user_id)
+member(action="remove_from_project", project_id="<uuid>", membership_id="<membership_uuid>")
+```
+
+#### 3. Work Item Relations (`workitem_relation`)
+Read and create links across 8 built-in types (`blocking`, `blocked_by`, `duplicate`, `relates_to`, `start_before`, `start_after`, `finish_before`, `finish_after`):
+```python
+# Create relation (target work items can belong to any project in the workspace)
+workitem_relation(
+    action="create",
+    project_id="<uuid>",
+    workitem_id="<issue_uuid_1>",
+    relation_type="blocking",
+    workitem_ids=["<issue_uuid_2>"],
+)
+
+# List relations (backend mirrors directions; reads grouped by relation type)
+workitem_relation(action="list", project_id="<uuid>", workitem_id="<issue_uuid_1>")
+```
+
+#### 4. Project Summary (`project`)
+Query specific metrics without pulling every counter:
+```python
+# Returns {id, name, identifier, counts: {issues: N, states: M}}
+project(action="summary", project_id="<uuid>", fields=["issues", "states"])
+```
+
+#### 5. Intake Queue Triage (`intake`)
+Manage the triage queue with verified single-PATCH updates:
+```python
+# Create an intake issue
+intake(action="create", project_id="<uuid>", name="Bug report", priority="high")
+
+# Triage: update status (-2: pending, -1: declined, 0: snoozed, 1: accepted, 2: duplicate)
+# Status 0 requires snoozed_till; status 2 requires duplicate_to
+intake(
+    action="update",
+    project_id="<uuid>",
+    workitem_id="<workitem_uuid>",
+    status=0,
+    snoozed_till="2026-12-01T09:00:00Z",
+)
+
+# Retrieve intake issue details
+intake(action="retrieve", project_id="<uuid>", workitem_id="<workitem_uuid>")
+
+# Delete unaccepted intake issue (removes both intake record and underlying issue)
+intake(action="delete", project_id="<uuid>", workitem_id="<workitem_uuid>")
+```
+
+#### 6. Files & Assets (`asset`)
+3-phase upload (register with Plane, upload directly to object storage, confirm) for unbound project files and user avatars/covers:
+```python
+# Upload project file not bound to a work item
+asset(
+    action="upload_project",
+    project_id="<uuid>",
+    name="document.pdf",
+    mime_type="application/pdf",
+    content_base64="<base64-encoded-content>",
+)
+
+# Get temporary signed download URL
+asset(action="download_url", asset_id="<asset_uuid>")
+
+# Upload user profile avatar or cover image (raster images: jpeg, png, webp, gif)
+asset(
+    action="upload_user",
+    entity_type="USER_AVATAR",
+    name="avatar.png",
+    mime_type="image/png",
+    content_base64="<base64-encoded-image>",
+)
+
+# Delete user asset
+asset(action="delete_user", asset_id="<user_asset_uuid>")
+```
+
+### Acceptance & Smoke Testing
+
+**Offline test suite** (contract tests plus the wire regression; no real
+stand needed):
+```bash
+uv run --extra dev pytest tests/fork_v1/ -v
+```
+The wire regression installs the built wheel into a clean virtualenv outside
+the source tree, runs the `plane-mcp-server` entry point as a child process,
+and speaks real MCP over child stdio and real streamable HTTP against a
+controlled mock of the fork REST API and its storage, all on loopback sockets.
+It covers all seven tools and the six workflows above, list/text/None result
+decoding, the cursor walk across empty filtered pages, snooze day-start
+verification, byte-exact upload/download round-trips, the PAT header matrix
+(missing, wrong, missing workspace header, success) and a child-log scan
+proving the PAT is never logged. It is a locally runnable regression only: it
+does not replace the real live acceptance below.
+
+**Live smoke against a disposable stand** (opt-in, fail closed):
+
+The destructive smoke runs only when the gate below is fully satisfied.
+PLANE_FORK_LIVE must be exactly 1 (any other value is refused, never guessed
+at) and PLANE_FORK_LIVE_CONFIRM_DISPOSABLE must be exactly DISPOSABLE, an
+explicit acknowledgement that the target is a throwaway stand whose data may
+be destroyed. The stand URL must be named explicitly on a loopback host and
+the expected workspace and project are verified against the stand's own
+responses; there is no fallback to PLANE_BASE_URL, to the public default, or
+to a stale PLANE_INTERNAL_BASE_URL, which is refused outright. Credentials
+come from the environment only -- never from repository files -- and are
+never echoed into failure messages or logs.
+
+```bash
+export PLANE_FORK_LIVE=1
+export PLANE_FORK_LIVE_CONFIRM_DISPOSABLE=DISPOSABLE
+export PLANE_FORK_LIVE_BASE_URL="http://127.0.0.1:8000"     # the disposable stand, loopback only
+export PLANE_FORK_LIVE_API_KEY="<dedicated-stand-pat>"
+export PLANE_FORK_LIVE_WORKSPACE="<expected-workspace-slug>"
+export PLANE_FORK_LIVE_PROJECT_ID="<expected-project-uuid>"
+export PLANE_FORK_LIVE_TEST_USER_ID="<disposable-test-user-uuid>"
+export PLANE_FORK_LIVE_STORAGE_ORIGINS="http://127.0.0.1:9000"
+uv run --extra dev pytest tests/fork_v1/test_live.py -v
+```
+
+With PLANE_FORK_LIVE unset the smoke is skipped; with it set and the gate
+unmet, the smoke FAILS listing every unmet requirement by variable name (no
+SKIP). The smoke runs the packaged wheel the same way as the wire regression
+and additionally verifies the effective workspace/project identity, the six
+workflows, decoding, the cursor walk, snooze and byte-exact downloads against
+the real stand. The browser end-to-end run is a separate dependent task, and
+tearing down the disposable stand (generic assets and relations have no
+DELETE) is part of the stand owner's teardown.
 
 ## Configuration
 

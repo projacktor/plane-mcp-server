@@ -14,6 +14,7 @@ from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 from starlette.routing import Mount
 
+from plane_mcp.client import get_api_profile
 from plane_mcp.server import get_header_mcp, get_oauth_mcp, get_stdio_mcp
 
 LOG_USER_INFO: bool = os.getenv("LOG_USER_INFO", "").lower() == "true"
@@ -126,28 +127,27 @@ async def combined_lifespan(oauth_app, header_app, sse_app):
                 yield
 
 
-def main() -> None:
-    """Run the MCP server."""
-    server_mode = ServerMode.STDIO
-    if len(sys.argv) > 1:
-        server_mode = ServerMode(sys.argv[1])
+def build_http_app(prefix: str = ""):
+    """Build the ASGI application served in HTTP mode.
 
-    if server_mode == ServerMode.STDIO:
-        # Validate API_KEY and PLANE_WORKSPACE_SLUG are set
-        if not os.getenv("PLANE_API_KEY"):
-            raise ValueError("PLANE_API_KEY is not set")
-        if not os.getenv("PLANE_WORKSPACE_SLUG"):
-            raise ValueError("PLANE_WORKSPACE_SLUG is not set")
+    Under the fork-v1 profile OAuth is refused outright, so only the API-key
+    (PAT) header transport is mounted at `{prefix}/http/api-key`; the OAuth and
+    SSE apps and their well-known routes are never built and no OAuth provider
+    configuration is read. The default profile keeps all three mounts.
+    """
+    header_mcp = get_header_mcp()
+    header_app = header_mcp.http_app(stateless_http=True)
 
-        get_stdio_mcp().run()
-        return
-
-    if server_mode == ServerMode.HTTP:
-        prefix = os.getenv("MCP_PATH_PREFIX") or ""
-
+    if get_api_profile() == "fork-v1":
+        app = Starlette(
+            routes=[
+                Mount(prefix + "/http/api-key", app=header_app),
+            ],
+            lifespan=lambda app: header_app.lifespan(app),
+        )
+    else:
         oauth_mcp = get_oauth_mcp(prefix + "/http")
         oauth_app = oauth_mcp.http_app(stateless_http=True)
-        header_app = get_header_mcp().http_app(stateless_http=True)
 
         sse_mcp = get_oauth_mcp(prefix)
         sse_app = sse_mcp.http_app(transport="sse")
@@ -171,13 +171,35 @@ def main() -> None:
             lifespan=lambda app: combined_lifespan(oauth_app, header_app, sse_app),
         )
 
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=["*"],
-            allow_credentials=False,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    return app
+
+
+def main() -> None:
+    """Run the MCP server."""
+    server_mode = ServerMode.STDIO
+    if len(sys.argv) > 1:
+        server_mode = ServerMode(sys.argv[1])
+
+    if server_mode == ServerMode.STDIO:
+        # Validate API_KEY and PLANE_WORKSPACE_SLUG are set
+        if not os.getenv("PLANE_API_KEY"):
+            raise ValueError("PLANE_API_KEY is not set")
+        if not os.getenv("PLANE_WORKSPACE_SLUG"):
+            raise ValueError("PLANE_WORKSPACE_SLUG is not set")
+
+        get_stdio_mcp().run()
+        return
+
+    if server_mode == ServerMode.HTTP:
+        prefix = os.getenv("MCP_PATH_PREFIX") or ""
+        app = build_http_app(prefix)
 
         # Configure uvicorn loggers to use JSON formatting too
         for uv_logger_name in ("uvicorn", "uvicorn.error"):
@@ -189,11 +211,13 @@ def main() -> None:
             uv_handler.addFilter(UserContextFilter())
             uv_logger.addHandler(uv_handler)
 
-        logger.info("Starting HTTP server at URLs: /mcp and /header/mcp")
+        host = os.getenv("PLANE_HTTP_HOST", "0.0.0.0")
+        port = int(os.getenv("PLANE_HTTP_PORT", "8211"))
+        logger.info("Starting HTTP server at %s:%s (mcp path prefix %r)", host, port, prefix)
         uvicorn.run(
             app,
-            host="0.0.0.0",
-            port=8211,
+            host=host,
+            port=port,
             log_level="info",
             access_log=False,
         )
