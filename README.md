@@ -7,7 +7,9 @@ work items, cycles, modules, releases, customers and more.
 Built on [FastMCP](https://github.com/jlowin/fastmcp) and the official
 [`plane-sdk`](https://pypi.org/project/plane-sdk/).
 
-- **33 tools**, one per Plane resource, covering 233 operations
+- **Two API profiles**: the self-hosted Plane fork by default (**7 tools**), or
+  the plane.so cloud catalogue via `PLANE_API_PROFILE=cloud` — **33 tools**, one
+  per Plane resource, covering 233 operations
 - **Local or remote** — stdio, streamable HTTP, SSE
 - **OAuth or API key** authentication
 
@@ -98,7 +100,8 @@ HTTP transport instead.
 
 ## Tools
 
-The server advertises 33 tools, one per resource. Each takes an `action`
+The default `fork-v1` profile advertises the seven fork tools; the opt-in
+`cloud` profile advertises 33 tools, one per resource. Each takes an `action`
 parameter that selects the operation:
 
 ```python
@@ -147,22 +150,27 @@ unchanged.
 
 ## API Profiles
 
-The server supports two distinct operational profiles chosen by the operator via `PLANE_API_PROFILE`:
+The operator chooses the API surface with `PLANE_API_PROFILE`:
 
-1. **`default` (upstream cloud & standard deployments)**:
-   - Uses the official `plane-sdk==0.3.3`.
-   - Full catalogue of 33 tools across standard resources, PQL query filtering, and OAuth / PAT / stdio transports.
-2. **`fork-v1` (Plane Fork v1)**:
+1. **Unset or blank — `fork-v1`, the default (Plane Fork v1)**:
    - Direct Django REST API adapter for the Plane fork backend (`@15c103573`).
    - Dedicated catalogue of **7 tools**: `state`, `workitem`, `member`, `workitem_relation`, `project`, `intake`, `asset`.
    - Native support for the `hold` workflow state group without SDK model drop or PQL dependency.
-   - Authentication via API key / PAT over stdio or HTTP headers (`/http/api-key/mcp`). OAuth is refused under `fork-v1`.
+   - Authentication via API key / PAT over stdio or HTTP headers (`/http/api-key/mcp`). OAuth is not built
+     and no OAuth credential is ever required. `PLANE_API_PROFILE=fork-v1` is accepted as an explicit
+     spelling of the default, but is not needed.
+2. **`cloud` (upstream cloud & standard deployments)** — explicit opt-in via `PLANE_API_PROFILE=cloud`:
+   - Uses the official `plane-sdk==0.3.3`.
+   - Full catalogue of 33 tools across standard resources, PQL query filtering, and OAuth / PAT / stdio transports.
+   - `PLANE_API_PROFILE=default` is accepted as a deprecated alias for `cloud`, so a deployment that pins
+     the old name keeps the catalogue it had.
 
-### Starting the Server under `fork-v1`
+Any other value is refused at startup with an error naming the accepted values.
+
+### Starting the Server (fork-v1, the default)
 
 **stdio:**
 ```bash
-export PLANE_API_PROFILE=fork-v1
 export PLANE_API_KEY="<your-api-key>"
 export PLANE_WORKSPACE_SLUG="<your-workspace-slug>"
 export PLANE_BASE_URL="http://localhost:8000"           # or self-hosted URL
@@ -172,12 +180,11 @@ uvx plane-mcp-server stdio
 
 **Streamable HTTP with Personal Access Token (PAT):**
 ```bash
-export PLANE_API_PROFILE=fork-v1
 export PLANE_BASE_URL="http://localhost:8000"
 export PLANE_ASSET_STORAGE_ORIGINS="http://localhost:9000"
 python -m plane_mcp http
 ```
-Under `fork-v1` only the API-key transport is mounted, at `/http/api-key/mcp`;
+By default only the API-key transport is mounted, at `/http/api-key/mcp`;
 the OAuth and SSE apps are not built and no OAuth configuration is read. The
 bind defaults to port 8211 on all interfaces; `PLANE_HTTP_HOST` and
 `PLANE_HTTP_PORT` override it (e.g. `127.0.0.1` and a free port for a local
@@ -314,6 +321,9 @@ The wire regression installs the built wheel into a clean virtualenv outside
 the source tree, runs the `plane-mcp-server` entry point as a child process,
 and speaks real MCP over child stdio and real streamable HTTP against a
 controlled mock of the fork REST API and its storage, all on loopback sockets.
+The children run with no `PLANE_API_PROFILE` and no OAuth variable at all, so
+the regression also proves the packaged default serves the fork catalogue over
+PAT alone.
 It covers all seven tools and the six workflows above, list/text/None result
 decoding, the cursor walk across empty filtered pages, snooze day-start
 verification, byte-exact upload/download round-trips, the PAT header matrix
@@ -382,9 +392,10 @@ Self-hosting the server itself:
 | Variable | Purpose |
 |---|---|
 | `PLANE_INTERNAL_BASE_URL` | Internal URL for server-to-server calls, preferred over `PLANE_BASE_URL` |
+| `PLANE_API_PROFILE` | API profile: unset for the default `fork-v1` catalogue, `cloud` for the plane.so cloud catalogue |
 | `REDIS_URL` | OAuth token storage as one connection URL (`redis://` or `rediss://` for TLS); wins over host/port |
 | `REDIS_HOST` / `REDIS_PORT` | OAuth token storage; falls back to in-memory |
-| `PLANE_OAUTH_PROVIDER_*` | OAuth client credentials and base URL |
+| `PLANE_OAUTH_PROVIDER_*` | OAuth client credentials and base URL — `cloud` profile only; the default fork profile never reads them |
 | `MCP_PATH_PREFIX` | Path prefix for the HTTP routes, when mounted behind a proxy — `/plane` serves `/plane/http/mcp` |
 
 ### OAuth redirect URIs

@@ -10,21 +10,43 @@ from plane import PlaneClient
 
 logger = get_logger(__name__)
 
-SUPPORTED_PROFILES = ("default", "fork-v1")
+DEFAULT_PROFILE = "fork-v1"
+SUPPORTED_PROFILES = ("fork-v1", "cloud")
+
+# Historical spellings kept working so an existing deployment's environment
+# selects the profile it selected before fork-v1 became the default: 'default'
+# named the cloud catalogue, and 'fork-v1' named the fork profile explicitly
+# when it had to be switched on.
+PROFILE_ALIASES = {
+    "fork-v1": "fork-v1",
+    "cloud": "cloud",
+    "default": "cloud",
+}
 
 
 def get_api_profile() -> str:
-    """Return the active API profile, defaulting to 'default'.
+    """Return the active API profile: 'fork-v1' unless PLANE_API_PROFILE opts into 'cloud'.
+
+    An absent or blank variable selects the fork-v1 default, so a self-hosted
+    fork installation works with no PLANE_API_PROFILE at all. The cloud
+    catalogue is an explicit opt-in via PLANE_API_PROFILE=cloud ('default' is a
+    deprecated alias for it, so existing cloud deployments keep their
+    behaviour).
 
     Raises:
-        ValueError: If PLANE_API_PROFILE is not one of the supported profiles.
+        ValueError: If PLANE_API_PROFILE is not one of the accepted values.
     """
-    profile = os.getenv("PLANE_API_PROFILE", "default").strip()
+    profile = os.getenv("PLANE_API_PROFILE", "").strip()
     if not profile:
-        profile = "default"
-    if profile not in SUPPORTED_PROFILES:
-        raise ValueError(f"Invalid PLANE_API_PROFILE: {profile!r}. Expected one of {SUPPORTED_PROFILES}.")
-    return profile
+        return DEFAULT_PROFILE
+    try:
+        return PROFILE_ALIASES[profile]
+    except KeyError:
+        raise ValueError(
+            f"Invalid PLANE_API_PROFILE: {profile!r}. Leave it unset (or blank) for the default "
+            f"'fork-v1' profile (self-hosted Plane fork), or set 'cloud' for the plane.so cloud "
+            f"catalogue ('default' is a deprecated alias for 'cloud')."
+        ) from None
 
 
 class PlaneClientContext(NamedTuple):

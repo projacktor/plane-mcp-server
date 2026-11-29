@@ -143,9 +143,13 @@ def fork_env(
     http_host: str | None = None,
     http_port: int | None = None,
 ) -> dict[str, str]:
-    """The explicit environment for a fork-v1 child process."""
+    """The explicit environment for a fork-v1 child process.
+
+    Deliberately sets no PLANE_API_PROFILE and no PLANE_OAUTH_PROVIDER_*: the
+    packaged default must serve the fork catalogue over PAT alone, so these
+    children also prove a fork installation needs neither.
+    """
     values = {
-        "PLANE_API_PROFILE": "fork-v1",
         "PLANE_API_KEY": api_key,
         "PLANE_WORKSPACE_SLUG": workspace_slug,
         "PLANE_BASE_URL": base_url,

@@ -26,45 +26,82 @@ def _token(token_str: str, **claims) -> AccessToken:
     )
 
 
-def test_two_servers_registered_sequentially(monkeypatch):
-    """Register two servers sequentially:
-    1. default profile advertises original 33 tools
-    2. validation action names match advertised action names for each server
+FORK_TOOL_NAMES = {
+    "state",
+    "workitem",
+    "member",
+    "workitem_relation",
+    "project",
+    "intake",
+    "asset",
+}
+
+
+def _advertised_names(server) -> set[str]:
+    return {t.name for t in asyncio.run(server.list_tools())}
+
+
+def test_absent_profile_is_fork_v1_with_seven_tools(monkeypatch):
+    """With PLANE_API_PROFILE unset, the fork-v1 catalogue is the default.
+
+    This is the user-visible correction: a self-hosted fork installation needs
+    no PLANE_API_PROFILE variable at all.
     """
-    # 1. Default profile
-    monkeypatch.setenv("PLANE_API_PROFILE", "default")
-    assert get_api_profile() == "default"
-    server_default = get_stdio_mcp()
+    monkeypatch.delenv("PLANE_API_PROFILE", raising=False)
+    assert get_api_profile() == "fork-v1"
 
-    default_tools = asyncio.run(server_default.list_tools())
-    default_names = {t.name for t in default_tools}
-    original_names = {mod.NAME for mod in RESOURCES}
-    assert default_names == original_names
+    names = _advertised_names(get_stdio_mcp())
+    assert names == FORK_TOOL_NAMES
 
-    default_validation_actions = set(ValidateActionArguments()._accepted.keys())
-    assert default_validation_actions == default_names
+    # Validation middleware accepts exactly the advertised tools.
+    assert set(ValidateActionArguments()._accepted.keys()) == names
 
-    # 2. Fork-v1 profile
+
+def test_blank_profile_is_fork_v1(monkeypatch):
+    """A blank or whitespace-only variable is treated as absent."""
+    for blank in ("", "   ", "\t"):
+        monkeypatch.setenv("PLANE_API_PROFILE", blank)
+        assert get_api_profile() == "fork-v1"
+
+
+def test_explicit_fork_v1_is_an_accepted_alias(monkeypatch):
+    """PLANE_API_PROFILE=fork-v1 is still accepted, as a spelling of the default."""
     monkeypatch.setenv("PLANE_API_PROFILE", "fork-v1")
     assert get_api_profile() == "fork-v1"
-    server_fork = get_stdio_mcp()
+    assert _advertised_names(get_stdio_mcp()) == FORK_TOOL_NAMES
 
-    fork_tools = asyncio.run(server_fork.list_tools())
-    fork_advertised_names = {t.name for t in fork_tools}
-    assert fork_advertised_names == {
-        "state",
-        "workitem",
-        "member",
-        "workitem_relation",
-        "project",
-        "intake",
-        "asset",
-    }
 
-    # Action names accepted by validation middleware match advertised tools
-    validation = ValidateActionArguments()
-    validation_action_names = set(validation._accepted.keys())
-    assert validation_action_names == fork_advertised_names
+def test_cloud_profile_is_an_explicit_opt_in(monkeypatch):
+    """PLANE_API_PROFILE=cloud selects the original 33-tool catalogue."""
+    monkeypatch.setenv("PLANE_API_PROFILE", "cloud")
+    assert get_api_profile() == "cloud"
+    server_cloud = get_stdio_mcp()
+
+    cloud_names = _advertised_names(server_cloud)
+    assert cloud_names == {mod.NAME for mod in RESOURCES}
+
+    # Validation action names match advertised action names for the cloud server.
+    assert set(ValidateActionArguments()._accepted.keys()) == cloud_names
+
+
+def test_default_alias_keeps_the_cloud_catalogue(monkeypatch):
+    """PLANE_API_PROFILE=default is a deprecated alias for 'cloud'.
+
+    Backward compatibility: before the fork-v1 default, 'default' named the
+    cloud catalogue, so an existing deployment that pins it keeps its behaviour.
+    """
+    monkeypatch.setenv("PLANE_API_PROFILE", "default")
+    assert get_api_profile() == "cloud"
+    assert _advertised_names(get_stdio_mcp()) == {mod.NAME for mod in RESOURCES}
+
+
+def test_both_catalogues_register_sequentially(monkeypatch):
+    """Register the fork default and the cloud opt-in sequentially on one process."""
+    monkeypatch.delenv("PLANE_API_PROFILE", raising=False)
+    assert _advertised_names(get_stdio_mcp()) == FORK_TOOL_NAMES
+
+    monkeypatch.setenv("PLANE_API_PROFILE", "cloud")
+    assert _advertised_names(get_stdio_mcp()) == {mod.NAME for mod in RESOURCES}
 
 
 def test_distinct_pat_and_workspace_headers_and_paths(api, monkeypatch):
@@ -122,10 +159,12 @@ def test_stdio_profile_auth(api, monkeypatch):
 
 
 def test_unknown_profile_raises_startup_error(monkeypatch):
-    """Unknown profile value raises startup error."""
+    """Unknown profile value raises startup error naming the accepted values."""
     monkeypatch.setenv("PLANE_API_PROFILE", "unknown-profile")
-    with pytest.raises(ValueError, match="PLANE_API_PROFILE"):
+    with pytest.raises(ValueError, match="PLANE_API_PROFILE") as exc_info:
         get_api_profile()
+    message = str(exc_info.value)
+    assert "cloud" in message and "fork-v1" in message
 
     with pytest.raises(ValueError, match="PLANE_API_PROFILE"):
         get_stdio_mcp()
@@ -270,30 +309,28 @@ def test_timeout_raises_without_retry(monkeypatch):
     assert call_count == 1, "Write operation must not be retried on timeout"
 
 
-def test_fork_v1_header_mcp_advertises_all_seven_tools(monkeypatch):
-    """Header-http FastMCP server also advertises all 7 tools under fork-v1."""
-    monkeypatch.setenv("PLANE_API_PROFILE", "fork-v1")
+def test_default_header_mcp_advertises_all_seven_tools(monkeypatch):
+    """Header-http FastMCP server advertises the 7 fork tools with no profile set."""
+    monkeypatch.delenv("PLANE_API_PROFILE", raising=False)
     from plane_mcp.server import get_header_mcp
 
     server = get_header_mcp()
     tools = asyncio.run(server.list_tools())
-    assert {t.name for t in tools} == {
-        "state",
-        "workitem",
-        "member",
-        "workitem_relation",
-        "project",
-        "intake",
-        "asset",
-    }
+    assert {t.name for t in tools} == FORK_TOOL_NAMES
 
 
 def test_fork_v1_instructions(monkeypatch):
-    """get_server_instructions() returns fork v1 instructions under fork-v1 profile."""
+    """get_server_instructions() follows the profile: fork by default, cloud on opt-in."""
     from plane_mcp.instructions import FORK_V1_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS, get_server_instructions
 
-    monkeypatch.setenv("PLANE_API_PROFILE", "default")
-    assert get_server_instructions() == SERVER_INSTRUCTIONS
+    monkeypatch.delenv("PLANE_API_PROFILE", raising=False)
+    assert get_server_instructions() == FORK_V1_SERVER_INSTRUCTIONS
 
     monkeypatch.setenv("PLANE_API_PROFILE", "fork-v1")
     assert get_server_instructions() == FORK_V1_SERVER_INSTRUCTIONS
+
+    monkeypatch.setenv("PLANE_API_PROFILE", "cloud")
+    assert get_server_instructions() == SERVER_INSTRUCTIONS
+
+    monkeypatch.setenv("PLANE_API_PROFILE", "default")
+    assert get_server_instructions() == SERVER_INSTRUCTIONS
