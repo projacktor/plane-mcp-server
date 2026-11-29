@@ -110,6 +110,15 @@ cycle(action="archive", project_id=..., cycle_id=...)
 Every tool's description lists its actions with their required and optional
 parameters, so the catalogue is self-documenting at call time.
 
+**Argument checking.** An argument an action has no use for is refused with an
+MCP tool error (`isError: true`) before anything reaches Plane — with a
+parameter suggestion when exactly one accepted name is close (`state_id`
+suggests `state`). A value equal to the parameter's advertised default is
+treated as client padding rather than as a choice, so callers that fill every
+parameter from the schema keep working; any other explicitly sent value counts,
+including `false`, `0` and `null`. An `update` that carries no field at all is
+refused instead of being sent as an empty PATCH.
+
 **→ [Full tool and action reference](plane_mcp/tools/README.md)**
 
 ### Querying work items

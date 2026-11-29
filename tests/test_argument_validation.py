@@ -26,9 +26,22 @@ os.environ.setdefault("PLANE_WORKSPACE_SLUG", "test")
 
 
 @pytest.fixture(scope="module")
-def rejection():
+def defaults(listed_tools):
+    """Tool name -> parameter -> the advertised default, for padding detection."""
+    return {
+        name: {p: prop["default"] for p, prop in (schema.get("properties") or {}).items() if "default" in prop}
+        for name, schema in listed_tools.items()
+    }
+
+
+@pytest.fixture(scope="module")
+def rejection(defaults):
     """The rejection message for a call, or None when the call is acceptable."""
-    return ValidateActionArguments().rejection
+
+    def check(tool: str, arguments: dict) -> str | None:
+        return ValidateActionArguments().rejection(tool, arguments, defaults.get(tool, {}))
+
+    return check
 
 
 @pytest.fixture(scope="module")
@@ -74,10 +87,37 @@ def test_project_id_is_accepted_on_count(rejection):
     assert rejection("workitem", {"action": "count", "project_id": "p"}) is None
 
 
-@pytest.mark.parametrize("value", ["", 0, None, [], {}, False], ids=["str", "int", "none", "list", "dict", "bool"])
-def test_an_argument_left_at_its_default_says_nothing_and_is_allowed(rejection, value):
-    """Some clients pad a request with every parameter; that is not an instruction."""
-    assert rejection("workitem", {"action": "count", "query": value}) is None
+def test_a_value_equal_to_the_advertised_default_is_padding_and_is_allowed(rejection):
+    """Some clients pad a request with every parameter; the padding chose nothing."""
+    assert rejection("workitem", {"action": "count", "query": ""}) is None
+
+
+@pytest.mark.parametrize(
+    ("param", "value"), [("query", None), ("name", False), ("state_id", 0)], ids=["none", "bool", "int"]
+)
+def test_an_explicit_value_that_is_not_the_default_is_a_choice_and_is_refused(rejection, param, value):
+    """False, 0 and null stop being amnesty the moment they differ from the default:
+    `state_id=0` was a deliberate answer, so silence about it is a lie."""
+    message = rejection("workitem", {"action": "count", param: value})
+    assert message and f"does not take: {param}" in message
+
+
+def test_an_explicit_false_on_a_none_default_is_refused(rejection):
+    """`default: false` reads as a decision, not as 'left alone'."""
+    message = rejection("state", {"action": "list", "default": False})
+    assert message and "does not take: default" in message
+
+
+def test_an_obvious_near_miss_names_the_accepted_parameter(rejection):
+    """`state_id` on update costs a round trip to discover without a hint."""
+    message = rejection("workitem", {"action": "update", "project_id": "p", "workitem_id": "w", "state_id": "s"})
+    assert message and "'state_id' -> 'state'" in message
+
+
+def test_a_distant_stray_gets_no_guess(rejection):
+    """A hint with two candidates is a coin flip dressed up as advice."""
+    message = rejection("workitem", {"action": "count", "xyzzy": "1"})
+    assert message and "Did you mean" not in message
 
 
 def test_action_itself_is_never_stray(rejection):
@@ -162,22 +202,6 @@ def test_a_call_padded_with_the_schema_defaults_is_never_refused(rejection, list
             assert rejection(name, arguments) is None, f"{name}.{action} refused its own defaults"
 
 
-def test_no_advertised_parameter_defaults_to_a_value_only_one_action_takes(listed_tools):
-    """The stray-argument rule reads a falsy value as "not chosen". A parameter whose
-    schema default is truthy is therefore indistinguishable from a deliberate one, so
-    it must be acceptable to every action of its tool."""
-    accepted = action_arguments()
-    for name, schema in listed_tools.items():
-        for param, prop in (schema.get("properties") or {}).items():
-            if param == "action" or not prop.get("default"):
-                continue
-            refused = [a for a, takes in accepted[name].items() if param not in takes]
-            assert not refused, (
-                f"{name}.{param} defaults to {prop['default']!r} but {', '.join(refused)} "
-                "would refuse it as a stray argument"
-            )
-
-
 # --- the middleware, through a real server -----------------------------------
 
 
@@ -231,3 +255,31 @@ def test_every_transport_gets_the_check():
     for factory in (server_module.get_stdio_mcp, server_module.get_header_mcp):
         stack = [type(m).__name__ for m in factory().middleware]
         assert "ValidateActionArguments" in stack, f"{factory.__name__} is missing the check"
+
+
+# --- refusals are tool errors on the wire ------------------------------------
+
+
+@pytest.mark.anyio
+async def test_a_stray_rejection_is_an_mcp_error_not_a_text_answer():
+    """isError absent means success to a programmatic caller; a refusal must not read as one."""
+    from fastmcp import Client
+
+    import plane_mcp.server as server_module
+
+    async with Client(server_module.get_stdio_mcp()) as client:
+        result = await client.call_tool_mcp("workitem", {"action": "count", "project_id": "p", "query": "urgent"})
+        assert result.isError is True
+        assert "does not take: query" in result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_a_missing_action_rejection_is_an_mcp_error_not_a_text_answer():
+    from fastmcp import Client
+
+    import plane_mcp.server as server_module
+
+    async with Client(server_module.get_stdio_mcp()) as client:
+        result = await client.call_tool_mcp("workitem", {"project_id": "p"})
+        assert result.isError is True
+        assert "requires an action" in result.content[0].text

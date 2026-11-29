@@ -495,11 +495,20 @@ def register(mcp: FastMCP) -> None:
             )
 
         if action == "update":
+            payload = write_payload()
+            if not payload:
+                # An empty PATCH would still touch the record (updated_at moves)
+                # while changing nothing, which reads as success to the caller.
+                return (
+                    "Error: update carries no field to change. Pass at least one of: "
+                    + ", ".join(WRITE_FIELDS)
+                    + ". To clear start_date, target_date or parent, send null for exactly that field."
+                )
             return client.work_items.update(
                 workspace_slug=workspace_slug,
                 project_id=project_id,
                 work_item_id=workitem_id,
-                data=UpdateWorkItem(**write_payload()),
+                data=UpdateWorkItem(**payload),
             )
 
         if action == "delete":

@@ -89,8 +89,7 @@ FOOTER = (
     "not listed, and Triage is a reserved name. "
     "Omit project_id to work with the workspace catalogue, which is where states live once the "
     "workspace owns them; sequence and default apply to a project's states only. "
-    "Reading tolerates groups a Plane fork added that the cloud SDK does not know: list and "
-    "retrieve pass them through unchanged instead of failing."
+    "Reads pass state groups unknown to the cloud SDK (a fork may add them)."
 )
 
 LEGACY = {
