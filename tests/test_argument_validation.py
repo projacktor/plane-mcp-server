@@ -9,12 +9,18 @@ answer to the question that was asked.
 Two halves: the rule, exercised directly, and the middleware through a real
 server -- the ordering against schema validation and against the retired-name
 transform are FastMCP details, so they are tested rather than assumed.
+
+A retired tool name is not exempt. It resolves to one canonical tool and one
+pre-bound action, so its call is judged by that action's rules under the
+parameter spellings that name shipped with -- and a supplied `action` cannot
+retarget it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -27,11 +33,28 @@ os.environ.setdefault("PLANE_WORKSPACE_SLUG", "test")
 
 @pytest.fixture(scope="module")
 def defaults(listed_tools):
-    """Tool name -> parameter -> the advertised default, for padding detection."""
-    return {
-        name: {p: prop["default"] for p, prop in (schema.get("properties") or {}).items() if "default" in prop}
-        for name, schema in listed_tools.items()
-    }
+    """Tool name -> parameter -> the advertised default, for padding detection.
+
+    A retired name resolves to the derived surface its caller sees, so its
+    defaults are read from that surface too, under the spellings it ships.
+    """
+    from fastmcp import FastMCP
+
+    from plane_mcp.tools import register_tools
+    from plane_mcp.tools.registry import alias_table
+
+    def advertised(schema: dict) -> dict:
+        return {p: prop["default"] for p, prop in (schema.get("properties") or {}).items() if "default" in prop}
+
+    out = {name: advertised(schema) for name, schema in listed_tools.items()}
+    mcp = FastMCP("test")
+    register_tools(mcp)
+    loop = asyncio.new_event_loop()
+    for legacy in alias_table():
+        tool = loop.run_until_complete(mcp.get_tool(legacy))
+        if tool is not None:
+            out[legacy] = advertised(tool.parameters or {})
+    return out
 
 
 @pytest.fixture(scope="module")
@@ -169,9 +192,62 @@ def test_an_unknown_tool_is_left_to_the_server(rejection):
     assert rejection("not_a_tool", {"action": "count", "query": "x"}) is None
 
 
-def test_a_retired_name_is_not_checked(rejection):
-    """It arrives with no action and under its own parameter spelling."""
+# --- a retired name is validated as the operation its name fixes -------------
+
+
+def test_a_retired_name_is_checked_but_its_own_spellings_pass(rejection):
+    """A retired name resolves to one canonical tool and one pre-bound action,
+    and its parameters arrive under the spelling that name shipped with --
+    `retrieve_work_item` takes `work_item_id` and always has."""
     assert rejection("retrieve_work_item", {"work_item_id": "w"}) is None
+    message = rejection("retrieve_work_item", {"work_item_id": "w", "pql": "x"})
+    assert message and "does not take: pql" in message
+
+
+def test_a_retired_name_refuses_a_stray_even_mixed_with_a_valid_edit(rejection):
+    """The reproducer: `update_work_item(name='new', pql='ignored')` ran an SDK
+    update and dropped `pql` on the floor -- an edit half-applied reads to the
+    caller as a successful edit."""
+    message = rejection("update_work_item", {"project_id": "p", "work_item_id": "w", "name": "new", "pql": "ignored"})
+    assert message and "does not take: pql" in message
+
+
+def test_a_retired_name_never_silently_corrects_a_misspelling(rejection):
+    """`state_id` is the near-miss of `state`, but repairing it would apply an
+    edit the caller never described. It is named, hinted, and refused."""
+    message = rejection("update_work_item", {"project_id": "p", "work_item_id": "w", "state_id": "s", "name": "new"})
+    assert message and "does not take: state_id" in message
+    assert message and "'state_id' -> 'state'" in message
+
+
+def test_a_retired_name_never_silently_switches_to_the_canonical_spelling(rejection):
+    """The retired surface ships `work_item_id`; `workitem_id` on it is a stray
+    like any other -- dispatch would refuse it, so validation must not wave it
+    through and let it fail later with a TypeError."""
+    message = rejection("update_work_item", {"project_id": "p", "workitem_id": "w", "name": "new"})
+    assert message and "does not take: workitem_id" in message
+    assert message and "'workitem_id' -> 'work_item_id'" in message
+
+
+def test_a_supplied_action_cannot_retarget_a_retired_name(rejection):
+    """`pql` is legal for list, but `update_work_item` runs update -- a supplied
+    action must not borrow another action's rules, or its operation."""
+    message = rejection("update_work_item", {"action": "list", "project_id": "p", "work_item_id": "w", "pql": "x"})
+    assert message and "'update'" in message
+    assert message and "does not take: action" in message
+
+
+def test_a_retired_name_takes_no_action_argument(rejection):
+    """The name already chose. An `action` echoed on it is a field of no action,
+    and dropping it silently would answer a question the caller did not ask."""
+    message = rejection("update_work_item", {"action": "update", "project_id": "p", "work_item_id": "w", "state": "s"})
+    assert message and "does not take: action" in message
+
+
+def test_a_retired_name_call_padded_with_advertised_defaults_is_not_refused(rejection):
+    """The padding amnesty travels with the surface: the derived schema's
+    defaults were filled in for the caller, not chosen by it."""
+    assert rejection("retrieve_work_item", {"work_item_id": "w", "pql": ""}) is None
 
 
 def test_every_action_of_every_resource_accepts_its_own_declaration(rejection):
@@ -243,7 +319,8 @@ def test_a_clean_call_is_not_blocked():
 
 
 def test_a_retired_name_still_works():
-    """169 aliases arrive under retired spellings; checking them would break every one."""
+    """169 aliases arrive under retired spellings; a valid one must survive the
+    check and reach Plane."""
     answer = _call("retrieve_work_item", {"project_id": "p", "work_item_id": "w"})
     assert "does not take" not in answer
 
@@ -283,3 +360,68 @@ async def test_a_missing_action_rejection_is_an_mcp_error_not_a_text_answer():
         result = await client.call_tool_mcp("workitem", {"project_id": "p"})
         assert result.isError is True
         assert "requires an action" in result.content[0].text
+
+
+# --- a retired name, through a real server -----------------------------------
+
+
+async def _call_retired(tool: str, arguments: dict):
+    """Call `tool` on a real server with a mocked SDK; return (result, sdk)."""
+    from fastmcp import Client
+
+    import plane_mcp.server as server_module
+
+    sdk = MagicMock()
+    with patch("plane_mcp.tools.workitem.get_plane_client_context", return_value=(sdk, "test-ws")):
+        async with Client(server_module.get_stdio_mcp()) as client:
+            result = await client.call_tool_mcp(tool, arguments)
+    return result, sdk
+
+
+@pytest.mark.anyio
+async def test_a_retired_name_with_a_stray_field_is_an_error_and_never_reaches_the_sdk():
+    """The reproducer, end to end. Before the fix this answered isError=false
+    with one SDK update -- `pql` silently dropped beside a valid edit."""
+    result, sdk = await _call_retired(
+        "update_work_item", {"project_id": "p", "work_item_id": "w", "name": "new", "pql": "ignored"}
+    )
+    assert result.isError is True
+    assert "does not take: pql" in result.content[0].text
+    assert sdk.work_items.update.call_count == 0
+
+
+@pytest.mark.anyio
+async def test_a_retired_name_with_a_misspelled_field_is_hinted_and_never_reaches_the_sdk():
+    """Before the fix this died in the tool with a TypeError naming nothing to
+    send instead. The hint costs nothing and saves a round trip."""
+    result, sdk = await _call_retired(
+        "update_work_item", {"project_id": "p", "work_item_id": "w", "state_id": "s", "name": "new"}
+    )
+    assert result.isError is True
+    text = result.content[0].text
+    assert "does not take: state_id" in text
+    assert "'state_id' -> 'state'" in text
+    assert sdk.work_items.update.call_count == 0
+
+
+@pytest.mark.anyio
+async def test_a_valid_retired_call_dispatches_exactly_one_sdk_update():
+    """The compatibility half: the retired spelling and the pre-bound action
+    must still reach the SDK, and with exactly one update call."""
+    result, sdk = await _call_retired("update_work_item", {"project_id": "p", "work_item_id": "w", "state": "s"})
+    assert not result.isError
+    assert sdk.work_items.update.call_count == 1
+    assert sdk.work_items.update.call_args.kwargs["work_item_id"] == "w"
+    assert sdk.work_items.update.call_args.kwargs["data"].state == "s"
+
+
+@pytest.mark.anyio
+async def test_a_supplied_action_on_a_retired_name_never_reaches_the_sdk():
+    """A supplied action must not retarget the name: `update_work_item` runs
+    update, so a delete asked for through it is refused, not silently re-routed
+    and not silently performed as something else."""
+    result, sdk = await _call_retired("update_work_item", {"project_id": "p", "work_item_id": "w", "action": "delete"})
+    assert result.isError is True
+    assert "does not take: action" in result.content[0].text
+    assert sdk.work_items.delete.call_count == 0
+    assert sdk.work_items.update.call_count == 0
